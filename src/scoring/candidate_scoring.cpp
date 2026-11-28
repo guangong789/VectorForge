@@ -1,5 +1,4 @@
 #include "candidate_scoring.hpp"
-#include "candidate_scoring_simd.hpp"
 
 #include "numeric_contract.hpp"
 #include "vectorforge/embedding_buffer.hpp"

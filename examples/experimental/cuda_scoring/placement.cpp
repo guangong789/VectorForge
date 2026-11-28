@@ -1,17 +1,27 @@
 #include "placement_cuda.hpp"
+#include "../../integration/ai_retrieval/workload_fixture.hpp"
+
+#include <vectorforge/validated_dataset.hpp>
 
 #include <dlfcn.h>
 #include <sys/utsname.h>
 
-#define main historical_workload_entry
-#include "../../integration/ai_retrieval/workload.cpp"
-#undef main
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <utility>
 
 #if defined(__x86_64__)
 #include <xmmintrin.h>
 #endif
 
 namespace {
+using namespace vectorforge;
+using namespace vectorforge::consumer::fixture;
 namespace cuda = placement_cuda;
 
 constexpr std::uint64_t s90_data = 9034647294887284646ULL;

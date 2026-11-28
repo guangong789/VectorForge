@@ -1,3 +1,6 @@
+#include "query_batch.hpp"
+#include "workload_fixture.hpp"
+
 #include <vectorforge/batched_executor.hpp>
 #include <vectorforge/column_batch.hpp>
 #include <vectorforge/embedding_buffer.hpp>
@@ -21,6 +24,8 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -32,61 +37,11 @@
 
 namespace {
 using namespace vectorforge;
-constexpr std::uint64_t seed = 0x56463112CULL;
-constexpr std::size_t dimension = 128, top_k = 20, batch_size = 1024, query_count = 8;
-constexpr std::size_t tenant_column = 0, category_column = 1, updated_column = 2, tokens_column = 3;
-constexpr std::int32_t tenant = 7, category = 2;
-constexpr std::int64_t cutoff = 1'700'000'000;
+using namespace vectorforge::consumer::fixture;
+
 constexpr std::size_t memory_budget = 512ULL * 1024 * 1024;
-struct Cell { std::string_view name; std::size_t rows, matches; };
-constexpr std::array cells{Cell{"N10K-S1", 10'000, 100}, Cell{"N10K-S90", 10'000, 9'000},
-                           Cell{"N100K-S1", 100'000, 1'000}, Cell{"N100K-S90", 100'000, 90'000}};
-const std::array predicates{Predicate{tenant_column, Comparison::equal, tenant},
-                            Predicate{category_column, Comparison::equal, category},
-                            Predicate{updated_column, Comparison::greater_equal, cutoff}};
-using Query = std::array<float, dimension>;
-using Queries = std::array<Query, query_count>;
-using Top = std::array<ScoredRecord, top_k>;
 
-void require(bool condition, const char* diagnostic) {
-    if (!condition) { throw std::runtime_error(diagnostic); }
-}
-
-// Explicit SplitMix64 transition, unsigned wraparound and rejection-bounded shuffle.
-// No standard-library distribution/shuffle implementation affects generated values.
-class Random {
-public:
-    explicit Random(std::uint64_t initial) : state_(initial) {}
-    std::uint64_t next() {
-        auto value = (state_ += 0x9E3779B97F4A7C15ULL);
-        value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        value = (value ^ (value >> 27)) * 0x94D049BB133111EBULL;
-        return value ^ (value >> 31);
-    }
-    std::size_t index(std::size_t bound) {
-        const auto wide = static_cast<std::uint64_t>(bound);
-        const auto threshold = (std::uint64_t{0} - wide) % wide;
-        std::uint64_t value;
-        do { value = next(); } while (value < threshold);
-        return static_cast<std::size_t>(value % wide);
-    }
-    float grid() { return static_cast<float>(static_cast<std::int32_t>(next() % 2049) - 1024) / 1024.0F; }
-private:
-    std::uint64_t state_;
-};
-
-// Application-owned oracle metadata, deliberately separate from ColumnBatch access.
-struct Metadata {
-    RecordID id;
-    std::int64_t updated_at;
-    std::int32_t tenant_id, category_id, token_count;
-};
-struct LogicalData {
-    std::vector<Metadata> rows;
-    std::vector<float> embeddings;
-};
-
-void preflight(const Cell& cell) {
+void preflight(const Cell& cell, bool report = true) {
     const auto embedding = cell.rows * dimension * sizeof(float);
     const auto numeric_ids = cell.rows * (3 * sizeof(std::int32_t) + sizeof(std::int64_t) + sizeof(RecordID));
     const auto oracle_metadata = cell.rows * sizeof(Metadata);
@@ -102,6 +57,7 @@ void preflight(const Cell& cell) {
     const auto runtime_allowance = std::size_t{64} * 1024 * 1024;
     const auto estimate = std::max({oracle_phase, admission_phase, query_phase}) + runtime_allowance;
     require(estimate <= memory_budget, "preflight estimate exceeds the 512 MiB budget");
+    if (!report) { return; }
     std::cout << "preflight cell=" << cell.name << " embedding_bytes=" << embedding
               << " numeric_id_bytes=" << numeric_ids << " oracle_metadata_bytes=" << oracle_metadata
               << " snapshot_payload_bytes=" << snapshot << " oracle_candidates_bytes=" << oracle_candidates
@@ -111,192 +67,6 @@ void preflight(const Cell& cell) {
               << " estimate_is_not_peak_RSS=true\n" << std::flush;
 }
 
-LogicalData generate(const Cell& cell) {
-    Random embeddings(seed), selection(seed + 1);
-    std::vector<unsigned char> mask(cell.rows, 0);
-    std::fill_n(mask.begin(), cell.matches, static_cast<unsigned char>(1));
-    for (std::size_t remaining = cell.rows; remaining > 1; --remaining) {
-        std::swap(mask[remaining - 1], mask[selection.index(remaining)]);
-    }
-    LogicalData data{std::vector<Metadata>(cell.rows), std::vector<float>(cell.rows * dimension)};
-    std::size_t failed = 0;
-    for (std::size_t row = 0; row < cell.rows; ++row) {
-        auto& metadata = data.rows[row];
-        metadata = {RecordID{1'000'003} + RecordID{2} * static_cast<RecordID>(row),
-                    cutoff + 1 + static_cast<std::int64_t>(row % 1000), tenant, category,
-                    1 + static_cast<std::int32_t>(row % 2048)};
-        if (mask[row] == 0) {
-            switch (failed++ % 3) {
-            case 0: metadata.tenant_id = 9; break;
-            case 1: metadata.category_id = 3; break;
-            case 2: metadata.updated_at = cutoff - 1 - static_cast<std::int64_t>(row % 1000); break;
-            }
-        }
-        for (std::size_t feature = 0; feature < dimension; ++feature) {
-            data.embeddings[row * dimension + feature] = embeddings.grid();
-        }
-    }
-    return data;
-}
-
-Queries query_inputs() {
-    Random random(seed + 2);
-    Queries queries;
-    for (std::size_t i = 0; i < queries.size(); ++i) {
-        for (auto& value : queries[i]) { value = random.grid(); }
-        for (std::size_t previous = 0; previous < i; ++previous) {
-            require(queries[i] != queries[previous], "query vectors must be distinct");
-        }
-    }
-    return queries;
-}
-
-struct Fingerprint {
-    std::uint64_t value = 14'695'981'039'346'656'037ULL;
-    void add(std::uint64_t word) {
-        // Canonical little-endian words, independent of structure padding/host layout.
-        for (unsigned byte = 0; byte < 8; ++byte) {
-            value = (value ^ ((word >> (byte * 8)) & 255U)) * 1'099'511'628'211ULL;
-        }
-    }
-};
-
-NumericConstant field(const Metadata& row, std::size_t column) {
-    switch (column) {
-    case tenant_column: return row.tenant_id;
-    case category_column: return row.category_id;
-    case updated_column: return row.updated_at;
-    case tokens_column: return row.token_count;
-    default: throw std::out_of_range("oracle metadata column");
-    }
-}
-template <typename T> bool compare(T value, T constant, Comparison comparison) {
-    switch (comparison) {
-    case Comparison::less: return value < constant;
-    case Comparison::less_equal: return value <= constant;
-    case Comparison::greater: return value > constant;
-    case Comparison::greater_equal: return value >= constant;
-    case Comparison::equal: return value == constant;
-    case Comparison::not_equal: return value != constant;
-    }
-    throw std::invalid_argument("oracle comparison");
-}
-bool matches(const Metadata& row) {
-    for (const auto& predicate : predicates) {
-        const auto value = field(row, predicate.column_index);
-        const auto match = std::visit([&]<typename T>(T constant) {
-            const auto* typed = std::get_if<T>(&value);
-            if (!typed) { throw std::invalid_argument("oracle predicate type"); }
-            return compare(*typed, constant, predicate.comparison);
-        }, predicate.constant);
-        if (!match) { return false; }
-    }
-    return true;
-}
-
-struct Expected {
-    std::size_t count = 0;
-    std::int64_t tokens = 0;
-    std::array<Top, query_count> ranked;
-};
-Expected independent_oracle(const LogicalData& data, const Queries& queries, const Cell& cell) {
-    Expected expected;
-    for (const auto& row : data.rows) {
-        if (!matches(row)) { continue; }
-        ++expected.count;
-        const auto delta = static_cast<std::int64_t>(row.token_count);
-        if ((delta > 0 && expected.tokens > std::numeric_limits<std::int64_t>::max() - delta) ||
-            (delta < 0 && expected.tokens < std::numeric_limits<std::int64_t>::min() - delta)) {
-            throw std::overflow_error("oracle token prefix overflow");
-        }
-        expected.tokens += delta;
-    }
-    require(expected.count == cell.matches, "actual candidate count differs from cell specification");
-    for (std::size_t q = 0; q < queries.size(); ++q) {
-        std::vector<ScoredRecord> candidates;
-        candidates.reserve(expected.count);
-        for (std::size_t row = 0; row < data.rows.size(); ++row) {
-            if (!matches(data.rows[row])) { continue; }
-            float score = 0.0F;
-            for (std::size_t feature = 0; feature < dimension; ++feature) {
-                score = std::fma(queries[q][feature], data.embeddings[row * dimension + feature], score);
-                if (!std::isfinite(score)) { throw std::overflow_error("oracle nonfinite FMA prefix"); }
-            }
-            candidates.push_back({data.rows[row].id, score});
-        }
-        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
-            return a.score > b.score || (a.score == b.score && a.id < b.id);
-        });
-        require(candidates.size() == expected.count && candidates.size() >= top_k, "oracle candidate enumeration");
-        std::copy_n(candidates.begin(), top_k, expected.ranked[q].begin());
-        // Full sort for every query; only twenty owning results persist, not M-capacity vectors.
-    }
-    return expected;
-}
-
-void exact(std::span<const ScoredRecord> actual, std::span<const ScoredRecord> expected) {
-    require(actual.size() == expected.size(), "Top-K result count mismatch");
-    for (std::size_t i = 0; i < actual.size(); ++i) {
-        require(actual[i].id == expected[i].id, "Top-K RecordID/order mismatch");
-        require(std::bit_cast<std::uint32_t>(actual[i].score) == std::bit_cast<std::uint32_t>(expected[i].score),
-                "Top-K score bit mismatch");
-    }
-}
-
-struct Inputs {
-    ColumnBatch columns;
-    EmbeddingBuffer embeddings;
-    std::vector<RecordID> ids;
-};
-Inputs own_inputs(LogicalData&& logical) {
-    const auto rows = logical.rows.size();
-    std::vector<std::int32_t> tenants, categories, tokens;
-    std::vector<std::int64_t> timestamps;
-    std::vector<RecordID> ids;
-    tenants.reserve(rows); categories.reserve(rows); tokens.reserve(rows); timestamps.reserve(rows); ids.reserve(rows);
-    for (const auto& row : logical.rows) {
-        tenants.push_back(row.tenant_id); categories.push_back(row.category_id);
-        timestamps.push_back(row.updated_at); tokens.push_back(row.token_count); ids.push_back(row.id);
-    }
-    std::vector<ColumnBatch::Column> columns;
-    columns.emplace_back(std::move(tenants)); columns.emplace_back(std::move(categories));
-    columns.emplace_back(std::move(timestamps)); columns.emplace_back(std::move(tokens));
-    return {ColumnBatch(std::move(columns)), EmbeddingBuffer(rows, dimension, std::move(logical.embeddings)), std::move(ids)};
-}
-Inputs construct_inputs(const Cell& cell) { return own_inputs(generate(cell)); }
-
-std::uint64_t query_fingerprint(const Queries& queries) {
-    Fingerprint hash;
-    for (const auto& query : queries) { for (const auto value : query) { hash.add(std::bit_cast<std::uint32_t>(value)); } }
-    return hash.value;
-}
-std::uint64_t result_fingerprint(std::span<const ScoredRecord> results) {
-    Fingerprint hash;
-    hash.add(results.size());
-    for (const auto& value : results) { hash.add(value.id); hash.add(std::bit_cast<std::uint32_t>(value.score)); }
-    return hash.value;
-}
-std::uint64_t input_fingerprint(const Inputs& inputs) {
-    Fingerprint hash;
-    const auto tenants = inputs.columns.column<std::int32_t>(tenant_column);
-    const auto categories = inputs.columns.column<std::int32_t>(category_column);
-    const auto timestamps = inputs.columns.column<std::int64_t>(updated_column);
-    const auto tokens = inputs.columns.column<std::int32_t>(tokens_column);
-    for (std::size_t row = 0; row < inputs.ids.size(); ++row) {
-        hash.add(inputs.ids[row]); hash.add(static_cast<std::uint32_t>(tenants[row]));
-        hash.add(static_cast<std::uint32_t>(categories[row])); hash.add(static_cast<std::uint64_t>(timestamps[row]));
-        hash.add(static_cast<std::uint32_t>(tokens[row]));
-    }
-    for (std::size_t row = 0; row < inputs.ids.size(); ++row) {
-        for (const auto value : inputs.embeddings.row(row)) { hash.add(std::bit_cast<std::uint32_t>(value)); }
-    }
-    return hash.value;
-}
-
-struct Golden {
-    Expected expected;
-    std::uint64_t data_hash = 0, query_hash = 0;
-};
 void export_golden(const std::string& path, const Cell& cell, const Golden& golden) {
     require(!std::filesystem::exists(path), "refusing to overwrite correctness expectations");
     std::ofstream output(path);
@@ -311,43 +81,6 @@ void export_golden(const std::string& path, const Cell& cell, const Golden& gold
     }
     output.close(); require(output.good(), "cannot finish correctness expectations");
 }
-Golden read_golden(const std::string& path, const Cell& cell) {
-    std::ifstream input(path);
-    std::string version, name;
-    std::size_t rows = 0;
-    Golden golden;
-    input >> version >> name >> rows >> golden.expected.count >> golden.expected.tokens >> golden.data_hash >> golden.query_hash;
-    require(input.good() && version == "VF_EXPECTATIONS_1" && name == cell.name && rows == cell.rows &&
-            golden.expected.count == cell.matches, "invalid correctness expectations header");
-    for (std::size_t q = 0; q < query_count; ++q) {
-        std::size_t index = query_count; std::uint64_t hash = 0;
-        input >> index >> hash;
-        require(input.good() && index == q, "invalid expected query ordering");
-        for (auto& value : golden.expected.ranked[q]) {
-            std::uint32_t bits = 0; input >> value.id >> bits; value.score = std::bit_cast<float>(bits);
-            require(input.good() && std::isfinite(value.score), "invalid expected score");
-        }
-        require(hash == result_fingerprint(golden.expected.ranked[q]), "corrupt expected result fingerprint");
-    }
-    input >> std::ws; require(input.eof(), "unexpected trailing expectation data");
-    return golden;
-}
-
-class NearestEnvironment {
-public:
-    NearestEnvironment() {
-        require(std::fegetenv(&previous_) == 0, "cannot save floating-point environment");
-        if (std::fesetround(FE_TONEAREST) != 0) {
-            (void)std::fesetenv(&previous_);
-            throw std::runtime_error("cannot set FE_TONEAREST");
-        }
-    }
-    ~NearestEnvironment() { (void)std::fesetenv(&previous_); }
-    NearestEnvironment(const NearestEnvironment&) = delete;
-    NearestEnvironment& operator=(const NearestEnvironment&) = delete;
-private:
-    std::fenv_t previous_;
-};
 
 void run(const Cell& cell, const std::string& export_path = {}) {
     preflight(cell);
@@ -404,11 +137,6 @@ void run(const Cell& cell, const std::string& export_path = {}) {
     // Ordinary finite grid inputs do not establish arbitrary libm-provider side-effect equivalence.
 }
 
-using Tick = std::int64_t;
-Tick now_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 struct QueryObservation { Tick start = 0, end = 0; std::size_t capacity_bytes = 0; };
 struct Session {
     Tick start = 0, end = 0;
@@ -597,14 +325,302 @@ void memory(const Measurement& m, const Queries& queries) {
     for (std::size_t q = 0; q < query_count; ++q) { if (q != 0) { std::cout << ','; } std::cout << observation.query[q].capacity_bytes; }
     std::cout << "]}\n";
 }
+
+using vectorforge::consumer::SchedulingPolicy;
+
+constexpr std::array policy_names{
+    std::pair{"s0", SchedulingPolicy::contiguous},
+    std::pair{"s1", SchedulingPolicy::round_robin},
+    std::pair{"s2", SchedulingPolicy::dynamic},
+};
+
+std::string_view policy_name(SchedulingPolicy policy) {
+    for (const auto& [name, candidate] : policy_names) {
+        if (policy == candidate) { return name; }
+    }
+    throw std::invalid_argument("unknown worker scheduling policy");
+}
+
+struct BatchMode {
+    std::string name;
+    std::optional<std::size_t> workers;
+    SchedulingPolicy policy = SchedulingPolicy::contiguous;
+};
+struct BatchBenchmark {
+    std::vector<std::size_t> worker_budgets;
+    std::vector<SchedulingPolicy> policies{SchedulingPolicy::contiguous};
+    std::size_t warmup = 2, iterations = 12;
+    std::size_t requests = query_count;
+    std::string_view order;
+    bool mixed = false;
+};
+
+BatchBenchmark batch_options(std::span<char*> args) {
+    BatchBenchmark options;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view option = args[i];
+        if (option == "--mixed") { options.mixed = true; continue; }
+        require(option == "--workers" || option == "--warmup" || option == "--iterations" ||
+                option == "--policy" || option == "--order" || option == "--requests", "unknown query batch option");
+        require(++i < args.size(), "missing query batch option value");
+        const std::string_view value = args[i];
+        if (option == "--order") {
+            require(value == "light-first" || value == "heavy-first" || value == "alternating" || value == "shuffled",
+                    "unknown mixed workload order");
+            options.order = value;
+            continue;
+        }
+        if (option == "--policy") {
+            const auto entry = std::ranges::find_if(policy_names, [&](const auto& item) { return item.first == value; });
+            require(entry != policy_names.end(), "worker policy must be s0, s1 or s2");
+            if (entry->second != SchedulingPolicy::contiguous) {
+                require(std::ranges::find(options.policies, entry->second) == options.policies.end(), "duplicate worker policy");
+                options.policies.push_back(entry->second);
+            }
+            continue;
+        }
+        std::size_t number = 0;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
+        require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size(), "invalid query batch option value");
+        if (option == "--workers") {
+            require(number > 0, "worker budget must be positive");
+            require(std::ranges::find(options.worker_budgets, number) == options.worker_budgets.end(), "duplicate worker budget");
+            options.worker_budgets.push_back(number);
+        } else if (option == "--warmup") {
+            require(number <= 20, "warmup must be at most 20 rounds");
+            options.warmup = number;
+        } else if (option == "--requests") {
+            require(number == query_count || number == 32, "requests must be 8 or 32");
+            options.requests = number;
+        } else {
+            require(number > 0 && number <= 100, "iterations must be between 1 and 100");
+            options.iterations = number;
+        }
+    }
+    require(options.mixed || options.order.empty(), "--order requires --mixed");
+    if (options.order.empty()) { options.order = options.mixed ? "light-first" : "original"; }
+    return options;
+}
+
+std::vector<std::size_t> request_order(const BatchBenchmark& options) {
+    std::vector<std::size_t> order(options.requests);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    const auto half = order.size() / 2;
+    if (options.order == "heavy-first") {
+        std::rotate(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(half), order.end());
+    } else if (options.order == "alternating") {
+        for (std::size_t i = 0; i < half; ++i) {
+            order[2 * i] = i;
+            order[2 * i + 1] = i + half;
+        }
+    } else if (options.order == "shuffled") {
+        Random random(seed + 3);
+        for (auto remaining = order.size(); remaining > 1; --remaining) {
+            std::swap(order[remaining - 1], order[random.index(remaining)]);
+        }
+    }
+    return order;
+}
+
+void emit_numbers(const auto& values) {
+    const char* separator = "";
+    std::cout << '[';
+    for (const auto number : values) {
+        std::cout << separator << number;
+        separator = ",";
+    }
+    std::cout << ']';
+}
+
+struct BatchQuerySample {
+    Tick assignment_ns, service_ns, completion_ns;
+};
+struct BatchSample {
+    std::size_t mode, round, effective, started, result_capacity_bytes;
+    Tick duration_ns;
+    std::vector<BatchQuerySample> queries;
+};
+struct BatchDiagnostic {
+    std::size_t peak;
+    std::vector<std::size_t> worker_by_request;
+    std::vector<Tick> service_by_worker;
+};
+
+void query_batch_benchmark(const Cell& cell, const BatchBenchmark& options) {
+    using namespace vectorforge::consumer;
+    const auto complete_start = now_ns();
+    const auto max_matches = options.mixed ? cell.rows : cell.matches;
+    preflight({cell.name, cell.rows, max_matches}, false);
+    require(std::fesetenv(FE_DFL_ENV) == 0 && std::fegetround() == FE_TONEAREST, "benchmark needs default nearest FP environment");
+    std::vector<BatchMode> modes{{"serial_a", std::nullopt}, {"serial_b", std::nullopt}};
+    for (const auto budget : options.worker_budgets) {
+        for (const auto policy : options.policies) {
+            const auto suffix = "workers_" + std::to_string(budget);
+            modes.push_back({policy == SchedulingPolicy::contiguous ? suffix : std::string(policy_name(policy)) + "_" + suffix,
+                             budget, policy});
+        }
+    }
+    const auto prep_start = now_ns();
+    std::vector<Query> queries(options.requests);
+    fill_queries(queries);
+    const auto order = request_order(options);
+    std::vector<QueryRequest> requests;
+    requests.reserve(options.requests);
+    for (const auto original : order) {
+        std::vector<Predicate> filters;
+        if (!options.mixed || original < options.requests / 2) { filters.assign(predicates.begin(), predicates.end()); }
+        requests.push_back({{queries[original].begin(), queries[original].end()}, std::move(filters), top_k, batch_size});
+    }
+    const auto preparation_ns = now_ns() - prep_start;
+
+    std::vector<Top> expected(options.requests);
+    std::shared_ptr<const ValidatedDataset> snapshot;
+    std::uint64_t data_hash = 0;
+    Tick construction_ns = 0, admission_ns = 0, verification_ns = 0;
+    {
+        const auto start = now_ns();
+        auto logical = generate(cell);
+        const auto generated = now_ns();
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            const auto matches = requests[i].predicates.empty() ? cell.rows : cell.matches;
+            expected[order[i]] = independent_top(logical, queries[order[i]], requests[i].predicates, matches);
+        }
+        const auto oracle_done = now_ns();
+        const auto source = own_inputs(std::move(logical));
+        const auto converted = now_ns();
+        data_hash = input_fingerprint(source);
+        const auto admission_start = now_ns();
+        snapshot = std::make_shared<const ValidatedDataset>(source.columns, source.embeddings, source.ids);
+        admission_ns = now_ns() - admission_start;
+        construction_ns = (generated - start) + (converted - oracle_done);
+        verification_ns = (oracle_done - generated) + (admission_start - converted);
+    }
+    const auto reference_start = now_ns();
+    Fingerprint result_hash;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        exact(execute_scalar_reference(*snapshot, requests[i].query, requests[i].predicates, requests[i].k), expected[order[i]]);
+    }
+    for (const auto& records : expected) { result_hash.add(result_fingerprint(records)); }
+    verification_ns += now_ns() - reference_start;
+
+    std::vector<BatchSample> samples;
+    std::vector<BatchDiagnostic> diagnostics;
+    samples.reserve(modes.size() * options.iterations);
+    diagnostics.reserve(modes.size());
+    const auto ns = [](auto duration) { return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count(); };
+    {
+        const QueryBatch batch(std::move(snapshot), std::move(requests));
+        const auto verify = [&](const BatchResult& result) {
+            std::size_t capacity_bytes = 0;
+            require(result.queries.size() == expected.size(), "query batch size mismatch");
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                const auto& outcome = result.queries[i].outcome;
+                if (const auto* error = std::get_if<std::exception_ptr>(&outcome)) { std::rethrow_exception(*error); }
+                const auto& records = std::get<QueryRecords>(outcome);
+                exact(records, expected[order[i]]);
+                capacity_bytes += records.capacity() * sizeof(ScoredRecord);
+            }
+            return capacity_bytes;
+        };
+        for (std::size_t round = 0; round < options.warmup + options.iterations; ++round) {
+            for (std::size_t position = 0; position < modes.size(); ++position) {
+                const auto rotated = round % 2 == 0 ? position : modes.size() - 1 - position;
+                const auto mode = (round / 2 + rotated) % modes.size();
+                const auto submitted = QueryClock::now();
+                const auto result = batch.execute(modes[mode].workers, false, modes[mode].policy);
+                const auto finished = QueryClock::now();
+                const auto verify_start = now_ns();
+                const auto capacity_bytes = verify(result);
+                verification_ns += now_ns() - verify_start;
+                if (round < options.warmup) { continue; }
+
+                BatchSample sample{mode, round - options.warmup, result.effective_workers, result.started_workers,
+                                   capacity_bytes, ns(finished - submitted), {}};
+                sample.queries.reserve(result.queries.size());
+                for (std::size_t i = 0; i < result.queries.size(); ++i) {
+                    const auto& slot = result.queries[i];
+                    sample.queries.push_back({ns(slot.started - submitted), ns(slot.finished - slot.started), ns(slot.finished - submitted)});
+                }
+                samples.push_back(std::move(sample));
+            }
+        }
+        for (const auto& mode : modes) {
+            auto result = batch.execute(mode.workers, true, mode.policy);
+            require(result.observed_peak_queries && *result.observed_peak_queries >= 1 &&
+                    *result.observed_peak_queries <= result.effective_workers, "query budget violated");
+            const auto verify_start = now_ns();
+            (void)verify(result);
+            verification_ns += now_ns() - verify_start;
+            require(result.observed_worker_by_request.size() == result.queries.size(), "missing worker assignments");
+            std::vector<Tick> service(result.effective_workers);
+            for (std::size_t i = 0; i < result.queries.size(); ++i) {
+                const auto& slot = result.queries[i];
+                service.at(result.observed_worker_by_request[i]) += ns(slot.finished - slot.started);
+            }
+            diagnostics.push_back({*result.observed_peak_queries, std::move(result.observed_worker_by_request), std::move(service)});
+        }
+    }
+    const auto complete_ns = now_ns() - complete_start;
+    std::cout << "{\"record\":\"batch_config\",\"cell\":\"" << cell.name << "\",\"mixed\":" << (options.mixed ? "true" : "false")
+              << ",\"seed\":" << seed << ",\"n\":" << cell.rows << ",\"m_filtered\":" << cell.matches << ",\"d\":" << dimension
+              << ",\"k\":" << top_k << ",\"batch\":" << batch_size << ",\"requests\":" << options.requests
+              << ",\"warmup_rounds\":" << options.warmup << ",\"measured_rounds\":" << options.iterations
+              << ",\"data_fp\":" << data_hash << ",\"query_fp\":" << query_fingerprint(queries) << ",\"result_fp\":" << result_hash.value
+              << ",\"fp_environment\":\"FE_DFL_ENV / FE_TONEAREST\",\"instrumented_timing\":false,\"worker_budgets\":";
+    emit_numbers(options.worker_budgets);
+    std::cout << ",\"workload_order\":\"" << options.order << "\",\"request_order\":";
+    emit_numbers(order);
+    std::cout << ",\"policies\":[";
+    const char* separator = "";
+    for (const auto policy : options.policies) {
+        std::cout << separator << '"' << policy_name(policy) << '"';
+        separator = ",";
+    }
+    std::cout << "]}\n";
+    std::cout << "{\"record\":\"batch_phases\",\"construction_ns\":" << construction_ns << ",\"admission_ns\":" << admission_ns
+              << ",\"preparation_ns\":" << preparation_ns << ",\"verification_ns\":" << verification_ns
+              << ",\"complete_ns\":" << complete_ns << "}\n";
+    for (const auto& sample : samples) {
+        const auto& mode = modes[sample.mode];
+        std::cout << "{\"record\":\"batch_sample\",\"mode\":\"" << mode.name << "\",\"round\":" << sample.round
+                  << ",\"policy\":\"" << (mode.workers ? policy_name(mode.policy) : "serial") << '"'
+                  << ",\"request_count\":" << options.requests << ",\"requested_workers\":" << mode.workers.value_or(1)
+                  << ",\"effective_workers\":" << sample.effective << ",\"started_workers\":" << sample.started
+                  << ",\"duration_ns\":" << sample.duration_ns << ",\"result_capacity_bytes\":" << sample.result_capacity_bytes
+                  << ",\"queries\":[";
+        for (std::size_t i = 0; i < sample.queries.size(); ++i) {
+            if (i != 0) { std::cout << ','; }
+            const auto& query = sample.queries[i];
+            std::cout << "{\"index\":" << i << ",\"request_id\":" << order[i]
+                      << ",\"assignment_ns\":" << query.assignment_ns << ",\"service_ns\":" << query.service_ns
+                      << ",\"completion_ns\":" << query.completion_ns << '}';
+        }
+        std::cout << "]}\n";
+    }
+    for (std::size_t i = 0; i < modes.size(); ++i) {
+        const auto& mode = modes[i];
+        const auto& diagnostic = diagnostics[i];
+        std::cout << "{\"record\":\"batch_diagnostic\",\"mode\":\"" << mode.name << "\",\"policy\":\""
+                  << (mode.workers ? policy_name(mode.policy) : "serial")
+                  << "\",\"observed_peak_queries\":" << diagnostic.peak << ",\"worker_by_request\":";
+        emit_numbers(diagnostic.worker_by_request);
+        std::cout << ",\"worker_service_ns\":";
+        emit_numbers(diagnostic.service_by_worker);
+        std::cout << "}\n";
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
     try {
-        require(argc >= 2, "usage: workload CELL [--export FILE | --mode timing|memory|profile --path bounded|full-sort --run-id ID --expectations FILE [--calls N (profile only)]]");
+        require(argc >= 2, "usage: workload CELL [--query-batch [--workers N]... [--policy s0|s1|s2]... [--requests 8|32] [--mixed [--order ORDER]] [--warmup N] [--iterations N] | --export FILE | --mode timing|memory|profile --path bounded|full-sort --run-id ID --expectations FILE [--calls N (profile only)]]");
         const auto cell = std::find_if(cells.begin(), cells.end(), [&](const auto& value) { return value.name == argv[1]; });
         if (cell == cells.end()) { throw std::invalid_argument("unknown workload cell"); }
         if (argc == 2) { run(*cell); return 0; }
+        if (std::string_view(argv[2]) == "--query-batch") {
+            query_batch_benchmark(*cell, batch_options({argv + 3, static_cast<std::size_t>(argc - 3)}));
+            return 0;
+        }
         if (argc == 4 && std::string_view(argv[2]) == "--export") { run(*cell, argv[3]); return 0; }
         require((argc == 10 || argc == 12) && std::string_view(argv[2]) == "--mode" && std::string_view(argv[4]) == "--path" &&
                 std::string_view(argv[6]) == "--run-id" && std::string_view(argv[8]) == "--expectations", "invalid measurement arguments");

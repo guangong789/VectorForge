@@ -27,5 +27,9 @@ inline constexpr std::size_t candidate_window_capacity = 32;
 std::size_t score_candidates(const EmbeddingBuffer& embeddings, std::span<const float> query,
                              std::span<const std::size_t> global_rows, std::span<float> output);
 
+// Generic scalar kernel used by production dispatch and private validation controls.
+std::size_t score_candidates_scalar(const EmbeddingBuffer&, std::span<const float>,
+                                    std::span<const std::size_t>, std::span<float>);
+
 } // namespace detail
 } // namespace vectorforge

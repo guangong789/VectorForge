@@ -6,11 +6,6 @@
 
 namespace vectorforge::detail {
 
-// Private integration/validation surface, never included by public headers.
-// The original generic scalar kernel is authoritative in all FP environments.
-std::size_t score_candidates_scalar(const EmbeddingBuffer&, std::span<const float>,
-                                    std::span<const std::size_t>, std::span<float>);
-
 // Nonthrowing eligibility check; an ineligible address must use the scalar path,
 // not introduce an exception ahead of an earlier candidate's scalar failure.
 inline bool simd_row_addressable(std::size_t row, std::size_t dimension) noexcept {

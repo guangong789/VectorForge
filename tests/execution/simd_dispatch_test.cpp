@@ -275,8 +275,8 @@ void allocation_precedence() {
 int main() {
     try {
         groups_and_numerics(); errors_and_addresses(); near_tie_queries(); changing_environment(); observable_side_effect_gate(); allocation_precedence();
-        std::cout << "PASS " << comparisons << " exact dispatch comparisons; native=" << detail::simd_hardware_supported()
-                  << "; legacy_marker=" << VECTORFORGE_TEST_SIMD_DISPATCH << '\n';
+        std::cout << "PASS " << comparisons << " exact dispatch comparisons; native="
+                  << detail::simd_hardware_supported() << '\n';
         return 0;
     } catch (const std::exception& e) { failure::armed = false; std::cerr << e.what() << '\n'; return 1; }
 }

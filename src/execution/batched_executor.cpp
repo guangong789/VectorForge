@@ -2,6 +2,7 @@
 
 #include "scoring/candidate_scoring.hpp"
 #include "predicate_evaluation.hpp"
+#include "prepared_predicates.hpp"
 #include "vectorforge/batch_view.hpp"
 #include "vectorforge/validated_dataset.hpp"
 
@@ -10,6 +11,17 @@
 #include <cmath>
 #include <stdexcept>
 #include <unordered_set>
+
+#ifdef VECTORFORGE_PREDICATE_STUDY
+#include "legacy_executor.hpp"
+#endif
+
+#ifdef VECTORFORGE_STAGE_MEASUREMENT
+#include "stage_timing.hpp"
+#define VF_STAGE_MARK(stage) do { if (trace) { trace->transition(benchmark::Stage::stage); } } while (false)
+#else
+#define VF_STAGE_MARK(stage) static_cast<void>(0)
+#endif
 
 namespace vectorforge {
 namespace {
@@ -31,6 +43,7 @@ void validate_query_vector(const EmbeddingBuffer& embeddings, std::span<const fl
     validate_floats(query);
 }
 
+#if !defined(VECTORFORGE_STAGE_MEASUREMENT) && !defined(VECTORFORGE_PREDICATE_STUDY)
 void validate_inputs(const ColumnBatch& columns, const EmbeddingBuffer& embeddings,
                      std::span<const RecordID> ids, std::span<const float> query,
                      std::span<const Predicate> predicates) {
@@ -61,13 +74,20 @@ void validate_inputs(const ColumnBatch& columns, const EmbeddingBuffer& embeddin
         validate_floats(embeddings.row(row));
     }
 }
+#endif
 
+template <typename Predicates>
 std::vector<ScoredRecord> execute_query(
     const ColumnBatch& columns, const EmbeddingBuffer& embeddings,
     std::span<const RecordID> record_ids, std::span<const float> query,
-    std::span<const Predicate> predicates, std::size_t k, std::size_t batch_size) {
+    Predicates predicates, std::size_t k, std::size_t batch_size
+#ifdef VECTORFORGE_STAGE_MEASUREMENT
+    , benchmark::StageTrace* trace
+#endif
+) {
     std::vector<ScoredRecord> candidates;
     if (k == 0) {
+        VF_STAGE_MARK(done);
         return candidates;
     }
     const auto better = [](const ScoredRecord& a, const ScoredRecord& b) {
@@ -78,8 +98,10 @@ std::vector<ScoredRecord> execute_query(
     std::size_t used = 0;
     auto flush = [&] {
         if (used == 0) { return; }
+        VF_STAGE_MARK(scoring);
         const auto completed = detail::score_candidates(embeddings, query, std::span(rows).first(used),
                                                         std::span(scores).first(used));
+        VF_STAGE_MARK(heap);
         for (std::size_t i = 0; i < completed; ++i) {
             const ScoredRecord candidate{record_ids[rows[i]], scores[i]};
             // With "better" as the heap comparator, the root is the worst
@@ -96,8 +118,10 @@ std::vector<ScoredRecord> execute_query(
         if (completed != used) {
             throw std::overflow_error("batched dot product produced a non-finite score");
         }
+        VF_STAGE_MARK(filtering);
         used = 0;
     };
+    VF_STAGE_MARK(filtering);
     for (std::size_t offset = 0; offset < columns.row_count();) {
         const auto batch = make_batch(columns, embeddings, offset, batch_size);
         for (std::size_t local = 0; local < batch.row_count(); ++local) {
@@ -110,12 +134,15 @@ std::vector<ScoredRecord> execute_query(
         // batch sizes. Advancing by batch_size instead could overflow or skip rows.
         offset += batch.row_count();
     }
+    VF_STAGE_MARK(sorting);
     std::sort_heap(candidates.begin(), candidates.end(), better);
+    VF_STAGE_MARK(done);
     return candidates;
 }
 
 } // namespace
 
+#if !defined(VECTORFORGE_STAGE_MEASUREMENT) && !defined(VECTORFORGE_PREDICATE_STUDY)
 std::vector<ScoredRecord> execute_batched(
     const ColumnBatch& columns, const EmbeddingBuffer& embeddings,
     std::span<const RecordID> record_ids, std::span<const float> query,
@@ -126,10 +153,22 @@ std::vector<ScoredRecord> execute_batched(
     validate_inputs(columns, embeddings, record_ids, query, predicates);
     return execute_query(columns, embeddings, record_ids, query, predicates, k, batch_size);
 }
+#endif
 
+#ifdef VECTORFORGE_STAGE_MEASUREMENT
+std::vector<ScoredRecord> benchmark::execute_batched_stages(
+    const ValidatedDataset& dataset, std::span<const float> query,
+    std::span<const Predicate> predicates, std::size_t k, std::size_t batch_size, StageTrace* trace) {
+    if (trace) { trace->start(); }
+#elif defined(VECTORFORGE_PREDICATE_STUDY)
+std::vector<ScoredRecord> benchmark::execute_legacy_predicates(
+    const ValidatedDataset& dataset, std::span<const float> query,
+    std::span<const Predicate> predicates, std::size_t k, std::size_t batch_size) {
+#else
 std::vector<ScoredRecord> execute_batched(
     const ValidatedDataset& dataset, std::span<const float> query,
     std::span<const Predicate> predicates, std::size_t k, std::size_t batch_size) {
+#endif
     if (batch_size == 0) {
         throw std::invalid_argument("batch size must be positive");
     }
@@ -137,7 +176,24 @@ std::vector<ScoredRecord> execute_batched(
     const auto& embeddings = dataset.embeddings();
     validate_query_vector(embeddings, query);
     detail::validate_predicates(columns, predicates);
-    return execute_query(columns, embeddings, dataset.record_ids(), query, predicates, k, batch_size);
+    const auto ids = dataset.record_ids();
+    const auto scan = [&](auto filters) {
+        return execute_query(columns, embeddings, ids, query, filters, k, batch_size
+#ifdef VECTORFORGE_STAGE_MEASUREMENT
+                             , trace
+#endif
+        );
+    };
+#ifndef VECTORFORGE_PREDICATE_STUDY
+    if (k != 0 && !predicates.empty() && predicates.size() <= detail::bound_predicate_capacity &&
+        columns.row_count() != 0) {
+        detail::BoundStorage storage;
+        return scan(detail::bind_validated(columns, predicates, storage));
+    }
+#endif
+    return scan(predicates);
 }
 
 } // namespace vectorforge
+
+#undef VF_STAGE_MARK

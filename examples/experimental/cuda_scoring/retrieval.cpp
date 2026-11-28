@@ -1,21 +1,35 @@
 #include "scoring.hpp"
+#include "../../integration/ai_retrieval/workload_fixture.hpp"
+
+#include <vectorforge/batched_executor.hpp>
+#include <vectorforge/filtered_count.hpp>
+#include <vectorforge/filtered_sum.hpp>
+#include <vectorforge/scalar_reference.hpp>
+#include <vectorforge/validated_dataset.hpp>
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
+#include <bit>
 #include <charconv>
-
-// Compile the historical fixture and oracle in this standalone executable only.
-// Its benchmark/CLI entry point is renamed and is never used by the experiment.
-#define main historical_workload_entry
-#include "../../integration/ai_retrieval/workload.cpp"
-#undef main
+#include <cmath>
+#include <concepts>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <utility>
 
 #if defined(__x86_64__)
 #include <xmmintrin.h>
 #endif
 
 namespace {
+using namespace vectorforge;
+using namespace vectorforge::consumer::fixture;
 namespace gpu = cuda_scoring_pilot;
 
 struct ScanPredicate {

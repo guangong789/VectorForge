@@ -3,15 +3,31 @@ project(VectorForge VERSION 0.1.0 LANGUAGES CXX)
 
 option(VECTORFORGE_ENABLE_SANITIZERS "Enable AddressSanitizer and UBSan" OFF)
 option(VECTORFORGE_BUILD_BENCHMARKS "Build the standalone benchmark and its smoke tests" OFF)
+option(VECTORFORGE_BUILD_STAGE_STUDY "Build the private trusted-query stage timing study" OFF)
 option(VECTORFORGE_SIMILARITY_DIAGNOSTICS "Save GCC reports and assembly for the benchmark-only similarity kernel" OFF)
 option(VECTORFORGE_BUILD_FMA_COMPARISON "Build isolated GCC/Clang x86-64 scalar FMA target comparisons" OFF)
 option(VECTORFORGE_BUILD_ACCUMULATOR_STUDY "Build the isolated four-accumulator numerical/performance study" OFF)
 option(VECTORFORGE_BUILD_CROSS_ROW_STUDY "Build the isolated AVX2/FMA gather feasibility prototype" OFF)
-option(VECTORFORGE_BUILD_AVX2_SCORING "Compile the private guarded AVX2 scoring candidate when supported" ON)
-option(VECTORFORGE_TEST_SIMD_DISPATCH "Legacy test marker only; cannot enable SIMD in production scoring" OFF)
-mark_as_advanced(VECTORFORGE_TEST_SIMD_DISPATCH)
+option(VECTORFORGE_BUILD_SCORER_STUDY "Build the controlled private AVX2/FMA scorer study" OFF)
+option(VECTORFORGE_BUILD_PREDICATE_STUDY "Build the controlled private predicate binding study" OFF)
+set(vectorforge_avx2_default OFF)
+if(VECTORFORGE_BUILD_SCORER_STUDY OR VECTORFORGE_BUILD_CROSS_ROW_STUDY)
+    set(vectorforge_avx2_default ON)
+endif()
+option(VECTORFORGE_BUILD_AVX2_SCORING "Compile the private guarded AVX2 scoring candidate when supported"
+    ${vectorforge_avx2_default})
+mark_as_advanced(VECTORFORGE_BUILD_AVX2_SCORING)
+if(VECTORFORGE_BUILD_STAGE_STUDY AND NOT VECTORFORGE_BUILD_BENCHMARKS)
+    message(FATAL_ERROR "Stage timing study requires VECTORFORGE_BUILD_BENCHMARKS")
+endif()
 if(VECTORFORGE_BUILD_CROSS_ROW_STUDY AND NOT VECTORFORGE_BUILD_BENCHMARKS)
     message(FATAL_ERROR "Cross-row study requires VECTORFORGE_BUILD_BENCHMARKS")
+endif()
+if(VECTORFORGE_BUILD_SCORER_STUDY AND NOT VECTORFORGE_BUILD_BENCHMARKS)
+    message(FATAL_ERROR "Scorer study requires VECTORFORGE_BUILD_BENCHMARKS")
+endif()
+if(VECTORFORGE_BUILD_PREDICATE_STUDY AND NOT VECTORFORGE_BUILD_BENCHMARKS)
+    message(FATAL_ERROR "Predicate study requires VECTORFORGE_BUILD_BENCHMARKS")
 endif()
 if(VECTORFORGE_BUILD_ACCUMULATOR_STUDY AND
    (NOT VECTORFORGE_BUILD_BENCHMARKS OR NOT VECTORFORGE_BUILD_FMA_COMPARISON))
@@ -54,6 +70,7 @@ add_library(vectorforge
     src/data/batch_view.cpp
     src/execution/scalar_reference.cpp
     src/execution/batched_executor.cpp
+    src/execution/prepared_predicates.cpp
     src/scoring/candidate_scoring.cpp
     src/scoring/candidate_dispatch.cpp
     src/data/validated_dataset.cpp
@@ -111,9 +128,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND NOT MSVC)
 endif()
 
 include(CTest)
-if(VECTORFORGE_TEST_SIMD_DISPATCH AND NOT BUILD_TESTING)
-    message(FATAL_ERROR "Legacy SIMD trial marker is restricted to BUILD_TESTING=ON validation builds")
-endif()
 if(BUILD_TESTING)
     add_executable(vectorforge_tests tests/data/data_foundation_test.cpp)
     target_link_libraries(vectorforge_tests PRIVATE VectorForge::vectorforge)
@@ -212,8 +226,6 @@ if(BUILD_TESTING)
     add_executable(vectorforge_simd_dispatch_tests tests/execution/simd_dispatch_test.cpp)
     target_link_libraries(vectorforge_simd_dispatch_tests PRIVATE VectorForge::vectorforge)
     target_include_directories(vectorforge_simd_dispatch_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_compile_definitions(vectorforge_simd_dispatch_tests PRIVATE
-        VECTORFORGE_TEST_SIMD_DISPATCH=$<BOOL:${VECTORFORGE_TEST_SIMD_DISPATCH}>)
     set_target_properties(vectorforge_simd_dispatch_tests PROPERTIES CXX_EXTENSIONS OFF)
     if(MSVC)
         target_compile_options(vectorforge_simd_dispatch_tests PRIVATE /W4 /permissive-)
@@ -299,6 +311,39 @@ inline constexpr bool sanitized = $<BOOL:${VECTORFORGE_ENABLE_SANITIZERS}>;
     add_executable(vectorforge_similarity_benchmark benchmarks/similarity/similarity_main.cpp)
     target_link_libraries(vectorforge_similarity_benchmark PRIVATE vectorforge_benchmark_support)
     set(vectorforge_benchmark_targets vectorforge_similarity_kernel vectorforge_benchmark_support vectorforge_benchmark vectorforge_topk_benchmark vectorforge_reuse_benchmark vectorforge_similarity_benchmark)
+    if(VECTORFORGE_BUILD_SCORER_STUDY)
+        add_subdirectory(benchmarks/scorer)
+    endif()
+    if(VECTORFORGE_BUILD_PREDICATE_STUDY)
+        add_subdirectory(benchmarks/predicate)
+    endif()
+    if(VECTORFORGE_BUILD_STAGE_STUDY)
+        # Compile the real executor a second time under a private entry point.
+        # The ordinary vectorforge target builds the same uninstrumented TU.
+        add_library(vectorforge_stage_executor OBJECT src/execution/batched_executor.cpp)
+        target_link_libraries(vectorforge_stage_executor PRIVATE VectorForge::vectorforge)
+        target_include_directories(vectorforge_stage_executor PRIVATE src benchmarks/stages)
+        target_compile_options(vectorforge_stage_executor PRIVATE "$<TARGET_PROPERTY:vectorforge,COMPILE_OPTIONS>")
+        target_compile_definitions(vectorforge_stage_executor PRIVATE
+            "$<TARGET_PROPERTY:vectorforge,COMPILE_DEFINITIONS>" VECTORFORGE_STAGE_MEASUREMENT)
+        set_target_properties(vectorforge_stage_executor PROPERTIES
+            CXX_EXTENSIONS OFF INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_executable(vectorforge_stage_study benchmarks/stages/stage_main.cpp)
+        target_link_libraries(vectorforge_stage_study PRIVATE vectorforge_benchmark_support vectorforge_stage_executor)
+        target_include_directories(vectorforge_stage_study PRIVATE src)
+        set_target_properties(vectorforge_stage_study PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        list(APPEND vectorforge_benchmark_targets vectorforge_stage_study)
+        if(BUILD_TESTING)
+            add_test(NAME stage_timing_contract COMMAND vectorforge_stage_study --check)
+            if(TARGET vectorforge_fmaf_errno_provider)
+                add_test(NAME stage_timing_provider_substitution COMMAND ${CMAKE_COMMAND} -E env
+                    "LD_PRELOAD=$<TARGET_FILE:vectorforge_fmaf_errno_provider>"
+                    $<TARGET_FILE:vectorforge_stage_study> --check-provider)
+                add_dependencies(vectorforge_stage_study vectorforge_fmaf_errno_provider)
+                set_tests_properties(stage_timing_provider_substitution PROPERTIES SKIP_RETURN_CODE 77)
+            endif()
+        endif()
+    endif()
     if(BUILD_TESTING)
         add_executable(vectorforge_benchmark_tests tests/benchmarks/benchmark_test.cpp)
         target_link_libraries(vectorforge_benchmark_tests PRIVATE vectorforge_benchmark_support)
